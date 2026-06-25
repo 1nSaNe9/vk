@@ -1,0 +1,16 @@
+{
+  "input_dim": 96,
+  "output_names": [
+    "brightness",
+    "contrast",
+    "saturation"
+  ],
+  "output_range": [
+    -1.0,
+    1.0
+  ],
+  "val_loss": 0.01687695436179638,
+  "val_mae": 0.21456678211688995,
+  "epoch": 1,
+  "description": "Predicts brightness/contrast/saturation corrections from image histogram"
+}
