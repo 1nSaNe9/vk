@@ -17,6 +17,7 @@ export default defineConfig({
       },
     },
   ],
+  base: '/vk/',
   worker: {
     format: 'iife',
   },

@@ -1,178 +1,353 @@
-/**
- * Image Enhancement Worker — ONNX Runtime Web 1.14.0
- * Uses importScripts (classic worker) + matching WASM from same version
- */
+// ─── Лог запуска Worker ──────────────────────────────────────────────────────
+console.log('[Worker] ⚡ Worker загружен и запущен!');
 
-import type { WorkerInMessage, WorkerOutMessage, TaskProgress } from '../types';
+// ─── Динамическая загрузка ONNX Runtime через import ──────────────────────
 
-// Load ORT 1.14.0 UMD bundle — defines globalThis.ort
-importScripts('/ort.min.js');
+let ort: any = null;
+let session: any = null;
+let modelLoaded = false;
 
-declare const ort: {
-  env: {
-    wasm: {
-      numThreads: number;
-      simd: boolean;
-      wasmPaths: string;
-    };
-  };
-  Tensor: new (type: string, data: Float32Array, dims: number[]) => unknown;
-  InferenceSession: {
-    create(path: string, opts?: object): Promise<{
-      run(feeds: Record<string, unknown>): Promise<Record<string, { data: Float32Array }>>;
-    }>;
-  };
-};
+// Определяем базовый путь из конфигурации Vite
+const basePath = (import.meta as any).env?.BASE_URL || '/';
 
-// Single-thread, SIMD off (more compatible), WASM files served from root
-ort.env.wasm.numThreads = 1;
-ort.env.wasm.simd       = false;
-ort.env.wasm.wasmPaths  = '/';
+// ─── Типы ────────────────────────────────────────────────────────────────────
 
-// ── Session singleton ─────────────────────────────────────────────────────────
-let sessionPromise: ReturnType<typeof ort.InferenceSession.create> | null = null;
+type TaskId = string;
 
-function getSession() {
-  if (!sessionPromise) {
-    sessionPromise = ort.InferenceSession.create('/model/enhancer.onnx', {
-      executionProviders: ['wasm'],
-    });
-  }
-  return sessionPromise;
+type TaskStatus = 'queued' | 'analyzing' | 'enhancing' | 'done' | 'error' | 'cancelled';
+
+interface Task {
+  id: TaskId;
+  imageData: ImageData;
+  status: TaskStatus;
+  progress: number;
+  message: string;
+  result?: ImageData;
+  error?: string;
 }
 
-// ── Active tasks ──────────────────────────────────────────────────────────────
-const activeTasks = new Set<string>();
+// ─── Состояние ───────────────────────────────────────────────────────────────
 
-self.onmessage = async (e: MessageEvent<WorkerInMessage>) => {
-  const msg = e.data;
-  if (msg.type === 'CANCEL') {
-    activeTasks.delete(msg.taskId);
-    postMsg({ type: 'CANCELLED', payload: { taskId: msg.taskId } });
-    return;
-  }
-  if (msg.type === 'START') {
-    activeTasks.add(msg.taskId);
-    await processImage(msg.taskId, msg.imageData);
-  }
-};
+let tasks = new Map<TaskId, Task>();
+let isProcessing = false;
 
-function postMsg(msg: WorkerOutMessage) {
-  (self as unknown as Worker).postMessage(msg);
-}
+// ─── Загрузка ONNX Runtime ──────────────────────────────────────────────────
 
-function report(taskId: string, status: TaskProgress['status'], progress: number, message: string) {
-  postMsg({ type: 'PROGRESS', payload: { taskId, status, progress, message } });
-}
-
-// ── Main pipeline ─────────────────────────────────────────────────────────────
-
-async function processImage(taskId: string, imageData: ImageData) {
-  const t0 = performance.now();
+async function loadONNXRuntime() {
+  console.log('[Worker] Загрузка ONNX Runtime...');
   try {
-    report(taskId, 'analyzing', 5, 'Загрузка ML-модели…');
-    const session = await getSession();
+    // @ts-ignore
+    ort = await import('onnxruntime-web');
+    console.log('[Worker] ✅ ONNX Runtime загружен');
+    return ort;
+  } catch (error) {
+    console.error('[Worker] ❌ Ошибка загрузки ONNX Runtime:', error);
+    throw new Error('Не удалось загрузить ONNX Runtime');
+  }
+}
 
-    if (!activeTasks.has(taskId)) return;
-    report(taskId, 'analyzing', 25, 'Анализ изображения…');
-    await tick();
+// ─── Загрузка модели ──────────────────────────────────────────────────────────
 
-    const features = computeHistogramFeatures(imageData);
-
-    if (!activeTasks.has(taskId)) return;
-    report(taskId, 'enhancing', 45, 'Подбор параметров (ML-модель)…');
-    await tick();
-
-    const inputTensor = new ort.Tensor('float32', features, [1, 96]);
-    const results     = await session.run({ histogram_features: inputTensor });
-    const output      = results['corrections'].data as Float32Array;
-
-    const corrections = {
-      brightness: clamp(output[0], -1, 1),
-      contrast:   clamp(output[1], -1, 1),
-      saturation: clamp(output[2], -1, 1),
-    };
-
-    if (!activeTasks.has(taskId)) return;
-    report(taskId, 'enhancing', 65, 'Применение коррекции…');
-    await tick();
-
-    const result = applyCorrections(imageData, corrections);
-    report(taskId, 'enhancing', 90, 'Финальная обработка…');
-    await tick();
-
-    if (!activeTasks.has(taskId)) return;
-    report(taskId, 'done', 100, 'Готово!');
-    activeTasks.delete(taskId);
-
-    postMsg({
-      type: 'DONE',
-      payload: { taskId, imageData: result, corrections, processingMs: Math.round(performance.now() - t0) },
+async function loadModel() {
+  console.log('[Worker] loadModel() вызван');
+  try {
+    self.postMessage({
+      type: 'progress',
+      status: 'loading',
+      progress: 0,
+      message: 'Загрузка ML-модели...',
     });
-  } catch (err) {
-    activeTasks.delete(taskId);
-    postMsg({
-      type: 'ERROR',
-      payload: { taskId, message: err instanceof Error ? err.message : 'Ошибка ML-модели' },
+
+    if (!ort) {
+      await loadONNXRuntime();
+    }
+
+    if (!ort) {
+      throw new Error('ONNX Runtime не загружен');
+    }
+
+    try {
+      ort.env.wasm.wasmPaths = basePath;
+      console.log('[Worker] WASM пути настроены:', basePath);
+    } catch (error) {
+      console.warn('[Worker] Не удалось настроить wasmPaths:', error);
+    }
+
+    const modelPath = `${basePath}model/enhancer.onnx`;
+    console.log('[Worker] Загрузка модели:', modelPath);
+    
+    session = await ort.InferenceSession.create(modelPath, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'enable',
+    });
+
+    modelLoaded = true;
+    console.log('[Worker] ✅ Модель загружена успешно');
+
+    self.postMessage({
+      type: 'progress',
+      status: 'ready',
+      progress: 10,
+      message: 'ML-модель загружена',
+    });
+  } catch (error) {
+    console.error('[Worker] ❌ Ошибка загрузки модели:', error);
+    self.postMessage({
+      type: 'error',
+      error: `Не удалось загрузить ML-модель: ${error instanceof Error ? error.message : String(error)}`,
     });
   }
 }
 
-// ── Feature extraction ────────────────────────────────────────────────────────
+// ─── Извлечение гистограммных признаков ──────────────────────────────────────
 
-function computeHistogramFeatures(imageData: ImageData): Float32Array {
-  const BINS  = 32;
-  const total = imageData.width * imageData.height;
-  const { data } = imageData;
-  const histR = new Float32Array(BINS);
-  const histG = new Float32Array(BINS);
-  const histB = new Float32Array(BINS);
-  for (let i = 0; i < data.length; i += 4) {
-    histR[Math.min(BINS - 1, Math.floor(data[i]     / 256 * BINS))]++;
-    histG[Math.min(BINS - 1, Math.floor(data[i + 1] / 256 * BINS))]++;
-    histB[Math.min(BINS - 1, Math.floor(data[i + 2] / 256 * BINS))]++;
+function extractHistogramFeatures(imageData: ImageData): Float32Array {
+  const { data, width, height } = imageData;
+  const bins = 32;
+  const histR = new Float32Array(bins);
+  const histG = new Float32Array(bins);
+  const histB = new Float32Array(bins);
+
+  const totalPixels = width * height;
+
+  for (let i = 0; i < totalPixels; i++) {
+    const idx = i * 4;
+    const r = data[idx] / 255;
+    const g = data[idx + 1] / 255;
+    const b = data[idx + 2] / 255;
+
+    const binR = Math.min(Math.floor(r * bins), bins - 1);
+    const binG = Math.min(Math.floor(g * bins), bins - 1);
+    const binB = Math.min(Math.floor(b * bins), bins - 1);
+
+    histR[binR]++;
+    histG[binG]++;
+    histB[binB]++;
   }
-  const features = new Float32Array(96);
-  for (let j = 0; j < BINS; j++) {
-    features[j]            = histR[j] / total;
-    features[BINS + j]     = histG[j] / total;
-    features[BINS * 2 + j] = histB[j] / total;
-  }
-  return features;
+
+  const sumR = histR.reduce((a, b) => a + b, 0);
+  const sumG = histG.reduce((a, b) => a + b, 0);
+  const sumB = histB.reduce((a, b) => a + b, 0);
+
+  if (sumR > 0) histR.forEach((_, i) => histR[i] /= sumR);
+  if (sumG > 0) histG.forEach((_, i) => histG[i] /= sumG);
+  if (sumB > 0) histB.forEach((_, i) => histB[i] /= sumB);
+
+  return new Float32Array([...histR, ...histG, ...histB]);
 }
 
-// ── Pixel correction ──────────────────────────────────────────────────────────
+// ─── Применение коррекций к изображению ─────────────────────────────────────
 
 function applyCorrections(
-  src: ImageData,
-  { brightness, contrast, saturation }: { brightness: number; contrast: number; saturation: number }
+  imageData: ImageData,
+  brightness: number,
+  contrast: number,
+  saturation: number
 ): ImageData {
-  const dst  = new ImageData(new Uint8ClampedArray(src.data), src.width, src.height);
-  const { data } = dst;
-  const lut     = new Uint8ClampedArray(256);
-  const bShift  = brightness * 255;
-  const cFactor = contrast > 0 ? 1 + contrast * 2 : 1 + contrast;
-  for (let i = 0; i < 256; i++) {
-    lut[i] = clamp255((i + bShift - 128) * cFactor + 128);
-  }
+  const { data, width, height } = imageData;
+  const result = new ImageData(new Uint8ClampedArray(data), width, height);
+
+  const brightFactor = brightness * 0.5;
+  const contrastFactor = 1 + contrast * 0.5;
+  const satFactor = 1 + saturation * 0.5;
+
   for (let i = 0; i < data.length; i += 4) {
-    let r = lut[data[i]];
-    let g = lut[data[i + 1]];
-    let b = lut[data[i + 2]];
-    if (saturation !== 0) {
-      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-      const f    = 1 + saturation;
-      r = clamp255(gray + (r - gray) * f);
-      g = clamp255(gray + (g - gray) * f);
-      b = clamp255(gray + (b - gray) * f);
-    }
-    data[i]     = r;
-    data[i + 1] = g;
-    data[i + 2] = b;
+    let r = data[i] / 255;
+    let g = data[i + 1] / 255;
+    let b = data[i + 2] / 255;
+
+    r += brightFactor;
+    g += brightFactor;
+    b += brightFactor;
+
+    r = ((r - 0.5) * contrastFactor) + 0.5;
+    g = ((g - 0.5) * contrastFactor) + 0.5;
+    b = ((b - 0.5) * contrastFactor) + 0.5;
+
+    const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+    r = gray + satFactor * (r - gray);
+    g = gray + satFactor * (g - gray);
+    b = gray + satFactor * (b - gray);
+
+    result.data[i] = Math.max(0, Math.min(255, Math.round(r * 255)));
+    result.data[i + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+    result.data[i + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+    result.data[i + 3] = 255;
   }
-  return dst;
+
+  return result;
 }
 
-function clamp(v: number, min: number, max: number) { return Math.max(min, Math.min(max, v)); }
-function clamp255(v: number): number { return v < 0 ? 0 : v > 255 ? 255 : Math.round(v); }
-function tick() { return new Promise<void>(r => setTimeout(r, 0)); }
+// ─── Основная функция обработки ──────────────────────────────────────────────
+
+async function processTask(taskId: TaskId) {
+  console.log('[Worker] processTask() вызван для:', taskId);
+  const task = tasks.get(taskId);
+  if (!task) {
+    console.warn('[Worker] Задача не найдена:', taskId);
+    return;
+  }
+
+  try {
+    // Шаг 1: Анализ гистограммы
+    task.status = 'analyzing';
+    task.progress = 20;
+    task.message = 'Анализ изображения...';
+    console.log('[Worker] Анализ изображения...');
+    self.postMessage({
+      type: 'progress',
+      taskId,
+      status: task.status,
+      progress: task.progress,
+      message: task.message,
+    });
+
+    const features = extractHistogramFeatures(task.imageData);
+    console.log('[Worker] Гистограмма извлечена, размер:', features.length);
+
+    // ✅ Проверка отмены — используем как any для обхода строгой проверки
+    if ((task as any).status === 'cancelled') {
+      console.log('[Worker] Задача отменена (шаг 1)');
+      self.postMessage({ type: 'cancelled', taskId });
+      return;
+    }
+
+    // Шаг 2: ML-инференс
+    task.status = 'enhancing';
+    task.progress = 50;
+    task.message = 'Применение AI-модели...';
+    console.log('[Worker] Запуск ML-инференса...');
+    self.postMessage({
+      type: 'progress',
+      taskId,
+      status: task.status,
+      progress: task.progress,
+      message: task.message,
+    });
+
+    if (!modelLoaded || !session) {
+      console.log('[Worker] Модель не загружена, загрузка...');
+      await loadModel();
+      if (!session) {
+        console.error('[Worker] Модель не загружена после вызова loadModel()');
+        throw new Error('Модель не загружена');
+      }
+    }
+
+    console.log('[Worker] Создание тензора...');
+    const tensor = new ort.Tensor('float32', features, [1, 96]);
+    console.log('[Worker] Запуск session.run()...');
+    const results = await session.run({
+      'histogram_features': tensor,
+    });
+
+    const corrections = results['corrections'].data as Float32Array;
+    const brightness = corrections[0];
+    const contrast = corrections[1];
+    const saturation = corrections[2];
+    console.log('[Worker] Результаты:', { brightness, contrast, saturation });
+
+    // ✅ Проверка отмены — используем как any для обхода строгой проверки
+    if ((task as any).status === 'cancelled') {
+      console.log('[Worker] Задача отменена (шаг 2)');
+      self.postMessage({ type: 'cancelled', taskId });
+      return;
+    }
+
+    // Шаг 3: Применение коррекций
+    task.status = 'enhancing';
+    task.progress = 80;
+    task.message = 'Применение коррекций к изображению...';
+    console.log('[Worker] Применение коррекций...');
+    self.postMessage({
+      type: 'progress',
+      taskId,
+      status: task.status,
+      progress: task.progress,
+      message: task.message,
+    });
+
+    const resultImageData = applyCorrections(
+      task.imageData,
+      brightness,
+      contrast,
+      saturation
+    );
+
+    task.status = 'done';
+    task.progress = 100;
+    task.message = 'Обработка завершена!';
+    task.result = resultImageData;
+
+    console.log('[Worker] ✅ Обработка завершена для:', taskId);
+    self.postMessage({
+      type: 'complete',
+      taskId,
+      status: task.status,
+      progress: task.progress,
+      message: task.message,
+      result: resultImageData,
+      corrections: { brightness, contrast, saturation },
+    });
+
+    setTimeout(() => tasks.delete(taskId), 5000);
+
+  } catch (error) {
+    console.error('[Worker] ❌ Ошибка обработки:', error);
+    task.status = 'error';
+    task.error = String(error);
+    self.postMessage({
+      type: 'error',
+      taskId,
+      error: String(error),
+    });
+  }
+}
+
+// ─── Обработка входящих сообщений ────────────────────────────────────────────
+
+self.onmessage = async (event: MessageEvent) => {
+  console.log('[Worker] Получено сообщение:', event.data);
+  const { type, taskId, imageData } = event.data;
+
+  if (type === 'enqueue') {
+    console.log('[Worker] enqueue для задачи:', taskId);
+    
+    const restoredImageData = new ImageData(
+      new Uint8ClampedArray(imageData.data),
+      imageData.width,
+      imageData.height
+    );
+    
+    tasks.set(taskId, {
+      id: taskId,
+      imageData: restoredImageData,
+      status: 'queued',
+      progress: 0,
+      message: 'Ожидание в очереди...',
+    });
+
+    if (!isProcessing) {
+      isProcessing = true;
+      console.log('[Worker] Начало обработки задачи:', taskId);
+      await processTask(taskId);
+      isProcessing = false;
+      console.log('[Worker] Обработка завершена, isProcessing=false');
+    } else {
+      console.log('[Worker] Уже обрабатывается другая задача, ожидание...');
+    }
+  }
+
+  if (type === 'cancel') {
+    console.log('[Worker] Отмена задачи:', taskId);
+    const task = tasks.get(taskId);
+    if (task) {
+      task.status = 'cancelled';
+      task.message = 'Отменено пользователем';
+    }
+  }
+};
+
+self.onerror = (error) => {
+  console.error('[Worker] Глобальная ошибка в Worker:', error);
+};

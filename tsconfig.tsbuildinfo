@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/dropzone.tsx","./src/components/enhancepanel.tsx","./src/components/formatpicker.tsx","./src/components/imagepreview.tsx","./src/hooks/useenhancer.ts","./src/hooks/useimageuploader.ts","./src/types/index.ts","./src/utils/enhancerapi.ts","./src/utils/imageutils.ts","./src/workers/enhancer.worker.ts"],"version":"5.9.3"}
